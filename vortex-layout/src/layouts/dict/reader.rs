@@ -4,13 +4,15 @@
 use std::ops::BitAnd;
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::OnceLock;
 
 use futures::FutureExt;
 use futures::TryFutureExt;
 use futures::future::BoxFuture;
+use futures::future::WeakShared;
 use futures::try_join;
+use parking_lot::Mutex;
 use vortex_array::ArrayRef;
+use vortex_array::Canonical;
 use vortex_array::IntoArray;
 use vortex_array::MaskFuture;
 use vortex_array::VortexSessionExecute;
@@ -20,6 +22,7 @@ use vortex_array::dtype::DType;
 use vortex_array::dtype::FieldMask;
 use vortex_array::dtype::Nullability;
 use vortex_array::optimizer::ArrayOptimizer;
+use vortex_error::SharedVortexResult;
 use vortex_error::VortexError;
 use vortex_error::VortexExpect;
 use vortex_error::VortexResult;
@@ -52,8 +55,12 @@ pub struct DictReader {
 
     /// Length of the values array
     values_len: usize,
-    /// Cached dict values array
-    values_array: OnceLock<SharedArrayFuture>,
+    /// The dict values, shared by the splits that read them. Only a weak handle is kept here: a
+    /// split holds its own handle from the moment it is built, so the values, and the canonical
+    /// form that the first split to need it computes, stay shared while any split over this
+    /// dictionary is pending, and are released with the last one rather than when the scan,
+    /// which owns this reader, ends.
+    values_array: Mutex<Option<WeakShared<BoxFuture<'static, SharedVortexResult<ArrayRef>>>>>,
     /// Cache of expression evaluation results on the values array by expression
     values_evals: WeakExprCache<SharedArrayFuture>,
 
@@ -101,28 +108,42 @@ impl DictReader {
         })
     }
 
-    fn values_array(&self) -> SharedArrayFuture {
+    fn new_values_array(&self) -> SharedArrayFuture {
         // We capture the name, so it may be wrong if we re-use the same reader within multiple
         // different parent readers. But that's rare...
         let values_len = self.values_len;
         let root = root()
             .bind(self.values.dtype())
             .vortex_expect("root must bind against the dictionary values dtype");
+        self.values
+            .projection_evaluation(
+                &(0..values_len as u64),
+                &root,
+                MaskFuture::new_true(values_len),
+            )
+            .vortex_expect("must construct dict values array evaluation")
+            .map_err(Arc::new)
+            .map(move |array| Ok(Shared::new(array?).into_array()))
+            .boxed()
+            .shared()
+    }
+
+    fn values_array(&self) -> SharedArrayFuture {
+        let mut slot = self.values_array.lock();
+        if let Some(values) = slot.as_ref().and_then(WeakShared::upgrade) {
+            return values;
+        }
+        let values = self.new_values_array();
+        *slot = values.downgrade();
+        values
+    }
+
+    /// The values that a pending split shares, if there are any.
+    fn shared_values_array(&self) -> Option<SharedArrayFuture> {
         self.values_array
-            .get_or_init(move || {
-                self.values
-                    .projection_evaluation(
-                        &(0..values_len as u64),
-                        &root,
-                        MaskFuture::new_true(values_len),
-                    )
-                    .vortex_expect("must construct dict values array evaluation")
-                    .map_err(Arc::new)
-                    .map(move |array| Ok(Shared::new(array?).into_array()))
-                    .boxed()
-                    .shared()
-            })
-            .clone()
+            .lock()
+            .as_ref()
+            .and_then(WeakShared::upgrade)
     }
 
     // This is the dict values array without canonicalization, if not already canonical
@@ -133,7 +154,7 @@ impl DictReader {
         let root = root()
             .bind(self.values.dtype())
             .vortex_expect("root must bind against the dictionary values dtype");
-        self.values_array.get().cloned().unwrap_or_else(|| {
+        self.shared_values_array().unwrap_or_else(|| {
             self.values
                 .projection_evaluation(
                     &(0..values_len as u64),
@@ -155,10 +176,15 @@ impl DictReader {
 
         self.values_evals.get_or_insert_with(expr, || {
             let expr = expr.detach_identity();
+            let session = self.session.clone();
             self.values_array_uncanonical()
                 .map(move |array| {
                     let array = array?.apply_bound(&expr)?;
-                    Ok(Shared::new(array).into_array())
+                    // The entry lives as long as the scan's filter. A lazy result would keep the
+                    // values, and the canonical form of them, alive with it, so only the
+                    // evaluated result is kept.
+                    let mut ctx = session.create_execution_ctx();
+                    Ok(array.execute::<Canonical>(&mut ctx)?.into_array())
                 })
                 .boxed()
                 .shared()
@@ -350,6 +376,7 @@ impl LayoutReader for DictReader {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Range;
     use std::sync::Arc;
     use std::sync::LazyLock;
 
@@ -394,6 +421,7 @@ mod tests {
     use crate::LayoutId;
     use crate::LayoutRef;
     use crate::LayoutStrategy;
+    use crate::layouts::dict::reader::DictReader;
     use crate::layouts::dict::reader::PUSHDOWN_ANNOTATION;
     use crate::layouts::dict::reader::split_expression_for_pushdown;
     use crate::layouts::dict::writer::DictLayoutOptions;
@@ -738,6 +766,42 @@ mod tests {
                 .unwrap()
                 .into_array();
             assert_arrays_eq!(actual, expected, &mut ctx);
+        })
+    }
+
+    #[expect(clippy::disallowed_methods, reason = "test-only id")]
+    #[test]
+    fn values_are_shared_by_pending_splits_and_released_with_the_last() {
+        let array = VarBinArray::from_iter(
+            [Some("abc"), Some("defg"), Some("abc"), Some("defg")],
+            DType::Utf8(Nullability::NonNullable),
+        )
+        .into_array();
+
+        block_on(|handle| async move {
+            let session = session_with_handle(handle);
+            let (layout, segments) = write_dict_layout(array, &session).await;
+            assert_eq!(layout.encoding_id(), LayoutId::new("vortex.dict"));
+            let reader = layout
+                .new_reader("".into(), segments, &session, &Default::default())
+                .unwrap();
+            let dict = reader.as_any().downcast_ref::<DictReader>().unwrap();
+            let expression = root().bind(reader.dtype()).unwrap();
+            let split = |range: Range<u64>| {
+                reader
+                    .projection_evaluation(&range, &expression, MaskFuture::new_true(2))
+                    .unwrap()
+            };
+
+            let first = split(0..2);
+            let second = split(2..4);
+            // Both splits and this handle hold the one values future.
+            assert_eq!(dict.shared_values_array().unwrap().strong_count(), Some(3));
+
+            drop(first.await.unwrap());
+            assert!(dict.shared_values_array().is_some());
+            drop(second.await.unwrap());
+            assert!(dict.shared_values_array().is_none());
         })
     }
 
